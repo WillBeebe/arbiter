@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -325,10 +326,11 @@ func Adjudicate(input AppealInput) (DecisionBundle, error) {
 			return DecisionBundle{}, fmt.Errorf("%w: missing cast_at from %q", ErrVoteOutsideWindow, rawVote.ReviewerID)
 		}
 		castAt := rawVote.CastAt.UTC()
-		if castAt.Before(canonCase.OpenedAt) || castAt.After(canonCase.VoteDeadline) {
-			return DecisionBundle{}, fmt.Errorf("%w: vote from %q at %s outside [%s, %s]",
+		if castAt.Before(canonCase.OpenedAt) || castAt.After(canonCase.VoteDeadline) || castAt.After(evaluatedAt) {
+			return DecisionBundle{}, fmt.Errorf("%w: vote from %q at %s outside [%s, %s] (evaluated_at %s)",
 				ErrVoteOutsideWindow, rawVote.ReviewerID, castAt.Format(time.RFC3339),
-				canonCase.OpenedAt.Format(time.RFC3339), canonCase.VoteDeadline.Format(time.RFC3339))
+				canonCase.OpenedAt.Format(time.RFC3339), canonCase.VoteDeadline.Format(time.RFC3339),
+				evaluatedAt.Format(time.RFC3339))
 		}
 
 		cited := make([]string, 0, len(rawVote.CitedEvidenceIDs))
@@ -628,7 +630,8 @@ func VerifyBundle(bundle DecisionBundle) error {
 			bundle.Accord.WinningCommitment != recomputed.Accord.WinningCommitment ||
 			bundle.Accord.OutcomeHash != recomputed.Accord.OutcomeHash ||
 			bundle.Accord.BundleVerified != recomputed.Accord.BundleVerified ||
-			bundle.Accord.DispositionAuthorized != recomputed.Accord.DispositionAuthorized {
+			bundle.Accord.DispositionAuthorized != recomputed.Accord.DispositionAuthorized ||
+			!maps.Equal(bundle.Accord.DispositionCommitments, recomputed.Accord.DispositionCommitments) {
 			return fmt.Errorf("%w: accord proof metadata mismatch", ErrBundleVerification)
 		}
 	}

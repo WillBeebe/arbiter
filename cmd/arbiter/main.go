@@ -11,15 +11,20 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/arbiter"
 )
 
 const (
-	exitOK    = 0
-	exitFail  = 1
-	exitUsage = 2
+	exitOK        = 0
+	exitFail      = 1
+	exitUsage     = 2
+	maxInputBytes = 4 << 20
+	maxJSONDepth  = 64
 )
 
 func main() {
@@ -206,12 +211,15 @@ func runAdjudicate(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 	}
 
 	if *outPath != "" {
+		if err := validateOutputPath(*outPath, fs.Arg(0)); err != nil {
+			return failAdjudicate(stdout, stderr, *asReport, *compact, err)
+		}
 		var buf bytes.Buffer
 		if err := writeJSON(&buf, payload, *compact); err != nil {
 			fmt.Fprintf(stderr, "arbiter adjudicate: encode json: %v\n", err)
 			return exitFail
 		}
-		if err := os.WriteFile(*outPath, buf.Bytes(), 0o600); err != nil {
+		if err := writeFileSafe(*outPath, buf.Bytes()); err != nil {
 			fmt.Fprintf(stderr, "arbiter adjudicate: write %s: %v\n", *outPath, err)
 			return exitFail
 		}
@@ -334,12 +342,181 @@ func failVerify(stdout, stderr io.Writer, asReport, compact bool, err error) int
 
 func readInput(path string, stdin io.Reader) ([]byte, error) {
 	if path == "-" {
-		return io.ReadAll(io.LimitReader(stdin, 4<<20))
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxInputBytes {
+			return nil, fmt.Errorf("input exceeds maximum size of %d bytes", maxInputBytes)
+		}
+		return raw, nil
 	}
-	return os.ReadFile(path)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to read symlink %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file %q", path)
+	}
+	if info.Size() > maxInputBytes {
+		return nil, fmt.Errorf("input file %q exceeds maximum size of %d bytes", path, maxInputBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxInputBytes {
+		return nil, fmt.Errorf("input file %q exceeds maximum size of %d bytes", path, maxInputBytes)
+	}
+	return raw, nil
+}
+
+func validateOutputPath(outPath, inputArg string) error {
+	cleanOut := filepath.Clean(outPath)
+	absOut, err := filepath.Abs(cleanOut)
+	if err != nil {
+		return fmt.Errorf("resolve output path: %w", err)
+	}
+	if inputArg != "-" {
+		absIn, err := filepath.Abs(filepath.Clean(inputArg))
+		if err == nil && absOut == absIn {
+			return fmt.Errorf("output path %q aliases input file", outPath)
+		}
+	}
+	if info, err := os.Lstat(cleanOut); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write through symlink %q", outPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %q", outPath)
+		}
+		if inputArg != "-" {
+			if inInfo, inErr := os.Lstat(inputArg); inErr == nil && os.SameFile(info, inInfo) {
+				return fmt.Errorf("output path %q aliases input file", outPath)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func writeFileSafe(outPath string, data []byte) error {
+	dir := filepath.Dir(outPath)
+	tmp, err := os.CreateTemp(dir, ".arbiter-out-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func validateStrictJSON(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("input contains invalid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := validateJSONValue(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func validateJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("JSON nesting exceeds maximum depth of %d", maxJSONDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected string object key")
+			}
+			norm := strings.ToLower(key)
+			if _, dup := seen[norm]; dup {
+				return fmt.Errorf("duplicate or case-variant JSON key %q", key)
+			}
+			seen[norm] = struct{}{}
+			if err := validateJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim('}') {
+			return errors.New("expected closing '}'")
+		}
+	case '[':
+		for dec.More() {
+			if err := validateJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim(']') {
+			return errors.New("expected closing ']'")
+		}
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+	return nil
 }
 
 func decodeStrictJSON(raw []byte, dst any) error {
+	if err := validateStrictJSON(raw); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
