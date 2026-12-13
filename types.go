@@ -308,6 +308,16 @@ type ClerkSignature struct {
 	Signature string `json:"signature"`
 }
 
+// VerifyOptions configures optional strict verification constraints for VerifyBundleWithOptions.
+type VerifyOptions struct {
+	// RequireClerkSignature fails verification if DecisionBundle.ClerkSignature is absent.
+	RequireClerkSignature bool
+
+	// PinnedClerks restricts accepted clerk signatures to operator-pinned independent
+	// (ID, PublicKey) pairs. When non-empty, a valid matching ClerkSignature is required.
+	PinnedClerks []Reviewer
+}
+
 // DecisionBundle is the self-contained, offline-verifiable adjudication output.
 type DecisionBundle struct {
 	Schema              string          `json:"schema"`

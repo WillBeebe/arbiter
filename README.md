@@ -60,11 +60,13 @@ Pipe `adjudicate` output directly into `verify` (zero private keys required):
 go run ./cmd/arbiter adjudicate fixtures/disputed-handoff.json | go run ./cmd/arbiter verify -
 ```
 
-Or save to a file and verify:
+Or save to a file and verify (optionally pinning an independent clerk):
 
 ```sh
 go run ./cmd/arbiter adjudicate -out /tmp/decision-bundle.json fixtures/disputed-handoff.json
 go run ./cmd/arbiter verify /tmp/decision-bundle.json
+# Optional strict clerk pin verification:
+# go run ./cmd/arbiter verify -require-clerk-sig -clerk-id <id> -clerk-pub <ed25519-hex> <bundle.json>
 ```
 
 ### 4. Run formatting, vet, and tests
@@ -101,8 +103,9 @@ Helpers for callers constructing signed votes, Nexum Accords, and clerk-sealed b
 
 - `arbiter.CaseDigest(c)`
 - `arbiter.SignVote(priv, vote)` / `arbiter.VerifyVoteSignature(pub, vote)`
-- `arbiter.BuildAccordSpec(c)` / `arbiter.BuildSignedAccordBundle(c, votes, evaluatedAt, panelKeys, resolverPriv)`
-- `arbiter.SignDecisionBundle(bundle, clerkID, clerkPriv)`
+- `arbiter.BuildAccordSpec(c)` / `arbiter.BuildSignedAccordBundle(c, votes, evaluatedAt, panelKeys, resolverPriv)` (public-ballot Ed25519-only helper; uses an unexported non-confidential X25519 placeholder)
+- `arbiter.BuildSignedAccordBundleWithIdentities(c, votes, evaluatedAt, panelIdentities, resolverIdentity)` (for independently generated `nex.Identity` keypairs with pinned `EncryptionKey`)
+- `arbiter.SignDecisionBundle(bundle, clerkID, clerkPriv)` / `arbiter.VerifyBundleWithOptions(bundle, opts)` (binds clerk ID, clerk public key, and bundle digest; supports operator-pinned independent clerks)
 
 ## Current Limits (Experimental Milestone 1)
 
@@ -128,4 +131,6 @@ Helpers for callers constructing signed votes, Nexum Accords, and clerk-sealed b
 
 ## Ecosystem
 
-Run `go run ./cmd/arbiter demo` to print a local example report for [Legatus](https://github.com/WillBeebe/legatus). See the [ecosystem plan](https://github.com/WillBeebe/legatus/blob/main/docs/roadmap.md) for the next integration milestones.
+Run `go run ./cmd/arbiter demo` to print an example report for [Legatus](https://github.com/WillBeebe/legatus).
+
+The [Nexum ecosystem roadmap](https://github.com/WillBeebe/nexum/blob/main/docs/ECOSYSTEM_ROADMAP.md) covers signed agreements, encrypted calls with [Comlink](https://github.com/WillBeebe/comlink-client), and coordinated work with [Nectere](https://github.com/WillBeebe/nectere).

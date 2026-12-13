@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/arbiter"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 type testFixture struct {
@@ -679,6 +680,18 @@ func TestRejectInvalidVotesAndSignatures(t *testing.T) {
 		}
 	})
 
+	t.Run("vote_cast_after_evaluated_at", func(t *testing.T) {
+		future := signVoteHelper(t, f, "panel-b", arbiter.VerdictRemand, "Cast after evaluation.", []string{"ev-repro"}, 30*time.Minute)
+		_, err := arbiter.Adjudicate(arbiter.AppealInput{
+			Case:        f.Case,
+			Votes:       []arbiter.SignedVote{future},
+			EvaluatedAt: f.OpenedAt.Add(15 * time.Minute),
+		})
+		if !errors.Is(err, arbiter.ErrVoteOutsideWindow) {
+			t.Fatalf("got %v, want ErrVoteOutsideWindow", err)
+		}
+	})
+
 	t.Run("unknown_evidence_cited", func(t *testing.T) {
 		badEv := signVoteHelper(t, f, "panel-b", arbiter.VerdictRemand, "Citing phantom evidence.", []string{"ev-does-not-exist"}, 10*time.Minute)
 		_, err := arbiter.Adjudicate(arbiter.AppealInput{Case: f.Case, Votes: []arbiter.SignedVote{badEv}, EvaluatedAt: f.EvaluatedAt})
@@ -762,6 +775,208 @@ func TestVerifyBundleTamperDetection(t *testing.T) {
 			t.Fatalf("got %v, want ErrAccordMismatch", err)
 		}
 	})
+}
+
+func TestClerkSignatureBindingAndPinning(t *testing.T) {
+	// Test both with Case.Resolver == nil (proving ClerkID is cryptographically
+	// bound in the Ed25519 signature itself) and with Case.Resolver != nil.
+	f := newTestFixture(t, 3, 3, 2, arbiter.TieBreakDeadlock)
+	f.Case.Resolver = nil
+	var err error
+	f.CaseDigest, err = arbiter.CaseDigest(f.Case)
+	if err != nil {
+		t.Fatalf("CaseDigest: %v", err)
+	}
+	votes := []arbiter.SignedVote{
+		signVoteHelper(t, f, "panel-a", arbiter.VerdictRemand, "Remand A.", []string{"ev-repro"}, 10*time.Minute),
+		signVoteHelper(t, f, "panel-b", arbiter.VerdictRemand, "Remand B.", []string{"ev-repro"}, 20*time.Minute),
+		signVoteHelper(t, f, "panel-c", arbiter.VerdictUphold, "Dissent C.", []string{"ev-handoff"}, 30*time.Minute),
+	}
+	bundle, err := arbiter.Adjudicate(arbiter.AppealInput{
+		Case:        f.Case,
+		Votes:       votes,
+		EvaluatedAt: f.EvaluatedAt,
+	})
+	if err != nil {
+		t.Fatalf("Adjudicate: %v", err)
+	}
+
+	clerkPriv, clerkPub := deterministicKey("independent-clerk-ext")
+	otherPriv, otherPub := deterministicKey("independent-clerk-other")
+	_ = otherPriv
+
+	signed, err := arbiter.SignDecisionBundle(bundle, "clerk-ext-1", clerkPriv)
+	if err != nil {
+		t.Fatalf("SignDecisionBundle: %v", err)
+	}
+	if err := arbiter.VerifyBundle(signed); err != nil {
+		t.Fatalf("VerifyBundle(signed): %v", err)
+	}
+
+	t.Run("rename_only_clerk_id_rejected", func(t *testing.T) {
+		renamed := signed
+		cs := *signed.ClerkSignature
+		cs.ClerkID = "clerk-renamed-independent"
+		renamed.ClerkSignature = &cs
+		if err := arbiter.VerifyBundle(renamed); !errors.Is(err, arbiter.ErrInvalidSignature) {
+			t.Fatalf("renamed ClerkID error = %v, want ErrInvalidSignature", err)
+		}
+	})
+
+	t.Run("pinned_clerk_exact_match_passes", func(t *testing.T) {
+		opts := arbiter.VerifyOptions{
+			PinnedClerks: []arbiter.Reviewer{{ID: "clerk-ext-1", PublicKey: clerkPub}},
+		}
+		if err := arbiter.VerifyBundleWithOptions(signed, opts); err != nil {
+			t.Fatalf("VerifyBundleWithOptions matching pin failed: %v", err)
+		}
+	})
+
+	t.Run("pinned_clerk_wrong_id_fails", func(t *testing.T) {
+		opts := arbiter.VerifyOptions{
+			PinnedClerks: []arbiter.Reviewer{{ID: "clerk-expected", PublicKey: clerkPub}},
+		}
+		if err := arbiter.VerifyBundleWithOptions(signed, opts); !errors.Is(err, arbiter.ErrBundleVerification) {
+			t.Fatalf("wrong pinned clerk ID error = %v, want ErrBundleVerification", err)
+		}
+	})
+
+	t.Run("pinned_clerk_wrong_key_fails", func(t *testing.T) {
+		opts := arbiter.VerifyOptions{
+			PinnedClerks: []arbiter.Reviewer{{ID: "clerk-ext-1", PublicKey: otherPub}},
+		}
+		if err := arbiter.VerifyBundleWithOptions(signed, opts); !errors.Is(err, arbiter.ErrBundleVerification) {
+			t.Fatalf("wrong pinned clerk key error = %v, want ErrBundleVerification", err)
+		}
+	})
+
+	t.Run("unsigned_bundle_rejected_when_clerk_required_or_pinned", func(t *testing.T) {
+		if err := arbiter.VerifyBundleWithOptions(bundle, arbiter.VerifyOptions{RequireClerkSignature: true}); !errors.Is(err, arbiter.ErrBundleVerification) {
+			t.Fatalf("RequireClerkSignature error = %v, want ErrBundleVerification", err)
+		}
+		opts := arbiter.VerifyOptions{
+			PinnedClerks: []arbiter.Reviewer{{ID: "clerk-ext-1", PublicKey: clerkPub}},
+		}
+		if err := arbiter.VerifyBundleWithOptions(bundle, opts); !errors.Is(err, arbiter.ErrBundleVerification) {
+			t.Fatalf("PinnedClerks unsigned error = %v, want ErrBundleVerification", err)
+		}
+	})
+}
+
+func TestRejectOrphanAccordHead(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("fixtures", "disputed-handoff.json"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var input arbiter.AppealInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+
+	t.Run("orphan_accord_head_without_bundle_rejected", func(t *testing.T) {
+		orphan := input
+		orphan.AccordBundle = nil
+		if orphan.AccordHead == "" {
+			t.Fatalf("expected fixture to include accord_head")
+		}
+		if _, err := arbiter.Adjudicate(orphan); !errors.Is(err, arbiter.ErrAccordMismatch) {
+			t.Fatalf("Adjudicate(orphan accord_head) = %v, want ErrAccordMismatch", err)
+		}
+	})
+
+	t.Run("proof_free_mode_preserved_when_both_absent", func(t *testing.T) {
+		proofFree := input
+		proofFree.AccordBundle = nil
+		proofFree.AccordHead = ""
+		bundle, err := arbiter.Adjudicate(proofFree)
+		if err != nil {
+			t.Fatalf("Adjudicate(proof-free): %v", err)
+		}
+		if bundle.Outcome != arbiter.OutcomeDecided || bundle.Accord == nil || bundle.Accord.BundleVerified || bundle.Accord.DispositionAuthorized {
+			t.Fatalf("unexpected proof-free bundle: outcome=%s accord=%+v", bundle.Outcome, bundle.Accord)
+		}
+		if err := arbiter.VerifyBundle(bundle); err != nil {
+			t.Fatalf("VerifyBundle(proof-free): %v", err)
+		}
+
+		// Tampering an orphan AccordHead into a proof-free DecisionBundle must also fail VerifyBundle.
+		tampered := bundle
+		accCopy := *bundle.Accord
+		accCopy.AccordHead = input.AccordHead
+		tampered.Accord = &accCopy
+		if err := arbiter.VerifyBundle(tampered); !errors.Is(err, arbiter.ErrAccordMismatch) {
+			t.Fatalf("VerifyBundle(orphan accord_head) = %v, want ErrAccordMismatch", err)
+		}
+	})
+}
+
+func TestIndependentNexumIdentitiesAccord(t *testing.T) {
+	f := newTestFixture(t, 3, 3, 2, arbiter.TieBreakDeadlock)
+
+	panelIDs := make(map[string]nex.Identity, len(f.Case.Panel))
+	for i := range f.Case.Panel {
+		id, err := nex.NewIdentity()
+		if err != nil {
+			t.Fatalf("nex.NewIdentity: %v", err)
+		}
+		pub, err := id.Public()
+		if err != nil {
+			t.Fatalf("id.Public: %v", err)
+		}
+		f.Case.Panel[i].PublicKey = hex.EncodeToString(pub.Signing)
+		f.Case.Panel[i].EncryptionKey = hex.EncodeToString(pub.Encryption)
+		f.PanelKeys[f.Case.Panel[i].ID] = ed25519.PrivateKey(id.Signing)
+		panelIDs[f.Case.Panel[i].ID] = id
+	}
+
+	resID, err := nex.NewIdentity()
+	if err != nil {
+		t.Fatalf("nex.NewIdentity(resolver): %v", err)
+	}
+	resPub, err := resID.Public()
+	if err != nil {
+		t.Fatalf("resID.Public: %v", err)
+	}
+	f.Case.Resolver.PublicKey = hex.EncodeToString(resPub.Signing)
+	f.Case.Resolver.EncryptionKey = hex.EncodeToString(resPub.Encryption)
+	f.ResolverPriv = ed25519.PrivateKey(resID.Signing)
+
+	f.CaseDigest, err = arbiter.CaseDigest(f.Case)
+	if err != nil {
+		t.Fatalf("CaseDigest: %v", err)
+	}
+
+	votes := []arbiter.SignedVote{
+		signVoteHelper(t, f, "panel-a", arbiter.VerdictRemand, "Remand with independent key.", []string{"ev-repro"}, 10*time.Minute),
+		signVoteHelper(t, f, "panel-b", arbiter.VerdictRemand, "Remand confirmed.", []string{"ev-repro"}, 20*time.Minute),
+		signVoteHelper(t, f, "panel-c", arbiter.VerdictUphold, "Dissent with independent key.", []string{"ev-handoff"}, 30*time.Minute),
+	}
+
+	// BuildSignedAccordBundle must refuse placeholder substitution when EncryptionKey is pinned.
+	if _, _, _, err := arbiter.BuildSignedAccordBundle(f.Case, votes, f.EvaluatedAt, f.PanelKeys, f.ResolverPriv); !errors.Is(err, arbiter.ErrAccordMismatch) {
+		t.Fatalf("BuildSignedAccordBundle with pinned EncryptionKey = %v, want ErrAccordMismatch", err)
+	}
+
+	accBundle, accHead, _, err := arbiter.BuildSignedAccordBundleWithIdentities(f.Case, votes, f.EvaluatedAt, panelIDs, resID)
+	if err != nil {
+		t.Fatalf("BuildSignedAccordBundleWithIdentities: %v", err)
+	}
+	bundle, err := arbiter.Adjudicate(arbiter.AppealInput{
+		Case:         f.Case,
+		Votes:        votes,
+		EvaluatedAt:  f.EvaluatedAt,
+		AccordBundle: &accBundle,
+		AccordHead:   accHead,
+	})
+	if err != nil {
+		t.Fatalf("Adjudicate: %v", err)
+	}
+	if bundle.Accord == nil || !bundle.Accord.BundleVerified || !bundle.Accord.DispositionAuthorized {
+		t.Fatalf("expected verified accord with independent nex.Identity keys, got %+v", bundle.Accord)
+	}
+	if err := arbiter.VerifyBundle(bundle); err != nil {
+		t.Fatalf("VerifyBundle: %v", err)
+	}
 }
 
 func TestFixturesEndToEnd(t *testing.T) {

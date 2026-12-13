@@ -568,6 +568,12 @@ func sortedContenderVerdicts(contenders []VerdictTally) []Verdict {
 // dissent preservation checks, bundle digest & optional clerk signature checks,
 // and Nexum v3.3.0 Accord replay verification when attached.
 func VerifyBundle(bundle DecisionBundle) error {
+	return VerifyBundleWithOptions(bundle, VerifyOptions{})
+}
+
+// VerifyBundleWithOptions verifies bundle offline and enforces optional clerk
+// signature requirements and operator-pinned independent clerk identities.
+func VerifyBundleWithOptions(bundle DecisionBundle, opts VerifyOptions) error {
 	if bundle.Schema != DecisionBundleSchema {
 		return fmt.Errorf("%w: unexpected schema %q", ErrBundleVerification, bundle.Schema)
 	}
@@ -577,7 +583,7 @@ func VerifyBundle(bundle DecisionBundle) error {
 
 	var accordBundle *nex.AccordBundle
 	var accordHead string
-	if bundle.Accord != nil && bundle.Accord.Bundle != nil {
+	if bundle.Accord != nil {
 		accordBundle = bundle.Accord.Bundle
 		accordHead = bundle.Accord.AccordHead
 	}
@@ -644,23 +650,62 @@ func VerifyBundle(bundle DecisionBundle) error {
 		return fmt.Errorf("%w: bundle_digest mismatch", ErrBundleVerification)
 	}
 
+	if len(opts.PinnedClerks) > 0 {
+		for _, pin := range opts.PinnedClerks {
+			if err := validateReviewer(pin, "pinned clerk"); err != nil {
+				return fmt.Errorf("%w: %w", ErrBundleVerification, err)
+			}
+			if err := validateIndependentActor(recomputed.Case, pin.ID, strings.ToLower(pin.PublicKey), "pinned clerk"); err != nil {
+				return fmt.Errorf("%w: %w", ErrBundleVerification, err)
+			}
+		}
+	}
+
+	if (opts.RequireClerkSignature || len(opts.PinnedClerks) > 0) && bundle.ClerkSignature == nil {
+		return fmt.Errorf("%w: clerk signature is required", ErrBundleVerification)
+	}
+
 	if bundle.ClerkSignature != nil {
 		cs := bundle.ClerkSignature
 		if !validIdentifier(cs.ClerkID) {
 			return fmt.Errorf("%w: invalid clerk_id", ErrBundleVerification)
 		}
-		pub, err := DecodeEd25519PublicKey(strings.ToLower(cs.PublicKey))
+		normPub := strings.ToLower(cs.PublicKey)
+		pub, err := DecodeEd25519PublicKey(normPub)
 		if err != nil {
 			return fmt.Errorf("%w: invalid clerk public_key: %v", ErrBundleVerification, err)
 		}
-		if err := validateIndependentActor(recomputed.Case, cs.ClerkID, strings.ToLower(cs.PublicKey), "clerk"); err != nil {
+		if err := validateIndependentActor(recomputed.Case, cs.ClerkID, normPub, "clerk"); err != nil {
 			return fmt.Errorf("%w: %w", ErrBundleVerification, err)
+		}
+		if recomputed.Case.Resolver != nil {
+			sameID := strings.EqualFold(cs.ClerkID, recomputed.Case.Resolver.ID)
+			sameKey := normPub == recomputed.Case.Resolver.PublicKey
+			if sameID != sameKey {
+				return fmt.Errorf("%w: clerk signature identity mismatches pinned case.resolver", ErrBundleVerification)
+			}
+		}
+		if len(opts.PinnedClerks) > 0 {
+			matched := false
+			for _, pin := range opts.PinnedClerks {
+				if cs.ClerkID == pin.ID && normPub == strings.ToLower(pin.PublicKey) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("%w: clerk (%q, %s) does not match any pinned clerk", ErrBundleVerification, cs.ClerkID, normPub)
+			}
 		}
 		sig, err := DecodeEd25519Signature(strings.ToLower(cs.Signature))
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrBundleVerification, err)
 		}
-		if !ed25519.Verify(pub, bundleSigningMessage(expectedDigest), sig) {
+		msg, err := clerkSigningMessage(cs.ClerkID, normPub, expectedDigest)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrBundleVerification, err)
+		}
+		if !ed25519.Verify(pub, msg, sig) {
 			return fmt.Errorf("%w: %w: clerk signature invalid", ErrBundleVerification, ErrInvalidSignature)
 		}
 	}

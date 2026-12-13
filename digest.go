@@ -19,6 +19,7 @@ const (
 	domainRationale      = "arbiter/rationale/v1"
 	domainVote           = "arbiter/vote/v1"
 	domainBundle         = "arbiter/decision-bundle/v1"
+	domainClerkBundle    = "arbiter/clerk-bundle/v2"
 	domainActionHash     = "arbiter/disposition-action/v1"
 	domainLimitsHash     = "arbiter/accord-limits/v1"
 	domainResolveReason  = "arbiter/accord-resolve/v1"
@@ -64,10 +65,11 @@ func DecodeEd25519Signature(hexSig string) ([]byte, error) {
 	return raw, nil
 }
 
-// DeriveX25519KeypairFromEd25519 derives a deterministic valid X25519 private
-// and public key from an Ed25519 public key so pure Ed25519 panel members can
-// participate in Nexum v3.3.0 Accords without extra key material.
-func DeriveX25519KeypairFromEd25519(edPub ed25519.PublicKey) ([]byte, []byte, error) {
+// derivePublicBallotPlaceholderX25519 derives a deterministic non-confidential
+// X25519 placeholder keypair strictly for public-ballot Nexum Accord signing
+// when a reviewer supplies only an Ed25519 key. It is intentionally unexported
+// and MUST NEVER be used to encrypt or protect confidential messages.
+func derivePublicBallotPlaceholderX25519(edPub ed25519.PublicKey) ([]byte, []byte, error) {
 	if len(edPub) != ed25519.PublicKeySize {
 		return nil, nil, fmt.Errorf("%w: invalid ed25519 public key length", ErrInvalidCase)
 	}
@@ -381,15 +383,34 @@ func ComputeBundleDigest(bundle DecisionBundle) (string, error) {
 	return domainHashJSON(domainBundle, copyBundle)
 }
 
-func bundleSigningMessage(bundleDigest string) []byte {
-	msg := make([]byte, len(domainBundle)+1+len(bundleDigest))
-	pos := copy(msg, domainBundle)
-	msg[pos] = 0
-	copy(msg[pos+1:], bundleDigest)
-	return msg
+type clerkSigningPayload struct {
+	Domain       string `json:"domain"`
+	ClerkID      string `json:"clerk_id"`
+	PublicKey    string `json:"public_key"`
+	BundleDigest string `json:"bundle_digest"`
 }
 
-// SignDecisionBundle attaches an independent clerk Ed25519 signature over bundle.BundleDigest.
+func clerkSigningMessage(clerkID, pubHex, bundleDigest string) ([]byte, error) {
+	payload := clerkSigningPayload{
+		Domain:       domainClerkBundle,
+		ClerkID:      clerkID,
+		PublicKey:    strings.ToLower(pubHex),
+		BundleDigest: strings.ToLower(bundleDigest),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	msg := make([]byte, len(domainClerkBundle)+1+sha256.Size*2)
+	pos := copy(msg, domainClerkBundle)
+	msg[pos] = 0
+	hex.Encode(msg[pos+1:], sum[:])
+	return msg, nil
+}
+
+// SignDecisionBundle attaches an independent clerk Ed25519 signature binding
+// clerkID, clerk public key, and bundle.BundleDigest under domainClerkBundle.
 // The clerk must not conflict with any excluded party or panel reviewer.
 func SignDecisionBundle(bundle DecisionBundle, clerkID string, priv ed25519.PrivateKey) (DecisionBundle, error) {
 	if !validIdentifier(clerkID) {
@@ -408,7 +429,11 @@ func SignDecisionBundle(bundle DecisionBundle, clerkID string, priv ed25519.Priv
 		return DecisionBundle{}, err
 	}
 	bundle.BundleDigest = digest
-	sig := ed25519.Sign(priv, bundleSigningMessage(digest))
+	msg, err := clerkSigningMessage(clerkID, pubHex, digest)
+	if err != nil {
+		return DecisionBundle{}, err
+	}
+	sig := ed25519.Sign(priv, msg)
 	bundle.ClerkSignature = &ClerkSignature{
 		ClerkID:   clerkID,
 		PublicKey: pubHex,

@@ -12,8 +12,10 @@ import (
 )
 
 // ReviewerNexumPublic builds a validated nex.Public identity for a reviewer.
-// If EncryptionKey is omitted, a deterministic valid X25519 public key is
-// derived from the reviewer's Ed25519 public key.
+// When EncryptionKey is supplied, it is used directly. When omitted, a
+// deterministic non-confidential placeholder X25519 public key is used strictly
+// to satisfy Nexum public-ballot Accord participant validation; such
+// placeholder keys MUST NOT be used for confidential encryption.
 func ReviewerNexumPublic(r Reviewer) (nex.Public, error) {
 	edPub, err := DecodeEd25519PublicKey(strings.ToLower(r.PublicKey))
 	if err != nil {
@@ -26,7 +28,7 @@ func ReviewerNexumPublic(r Reviewer) (nex.Public, error) {
 			return nex.Public{}, fmt.Errorf("%w: invalid x25519 encryption_key", ErrInvalidCase)
 		}
 	} else {
-		_, encPub, err = DeriveX25519KeypairFromEd25519(edPub)
+		_, encPub, err = derivePublicBallotPlaceholderX25519(edPub)
 		if err != nil {
 			return nex.Public{}, err
 		}
@@ -41,14 +43,17 @@ func ReviewerNexumPublic(r Reviewer) (nex.Public, error) {
 	return pub, nil
 }
 
-// NexumIdentityFromEd25519 wraps an Ed25519 private key as a nex.Identity with
-// a deterministic derived X25519 encryption keypair matching ReviewerNexumPublic.
-func NexumIdentityFromEd25519(priv ed25519.PrivateKey) (nex.Identity, error) {
+// publicBallotAccordSigner wraps an Ed25519 private key in a temporary
+// nex.Identity strictly for signing public-ballot nex.AccordCommand messages.
+// The derived X25519 placeholder is non-confidential and never leaves this
+// package. Callers requiring confidential Nexum identities must supply
+// independently generated nex.Identity values via BuildSignedAccordBundleWithIdentities.
+func publicBallotAccordSigner(priv ed25519.PrivateKey) (nex.Identity, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return nex.Identity{}, fmt.Errorf("%w: invalid ed25519 private key length", ErrInvalidSignature)
 	}
 	pub := priv.Public().(ed25519.PublicKey)
-	encPriv, _, err := DeriveX25519KeypairFromEd25519(pub)
+	encPriv, _, err := derivePublicBallotPlaceholderX25519(pub)
 	if err != nil {
 		return nex.Identity{}, err
 	}
@@ -226,10 +231,11 @@ func buildAccordSpecCanonical(canon AppealCase, caseDigest string) (nex.AccordSp
 	return spec, commitments, nil
 }
 
-// BuildSignedAccordBundle constructs a complete, offline-verifiable Nexum v3.3.0
-// AccordBundle for c using the panel reviewers' Ed25519 private keys and the
-// independent resolver's Ed25519 private key.
-// c.Resolver must be populated and match resolverPriv.
+// BuildSignedAccordBundle constructs a complete, offline-verifiable public-ballot
+// Nexum v3.3.0 AccordBundle for c using Ed25519-only panel keys and an
+// independent resolver Ed25519 key. If any panel reviewer or the resolver pins
+// an explicit EncryptionKey, use BuildSignedAccordBundleWithIdentities with
+// independently generated nex.Identity keypairs instead.
 func BuildSignedAccordBundle(
 	c AppealCase,
 	votes []SignedVote,
@@ -244,12 +250,64 @@ func BuildSignedAccordBundle(
 	if canon.Resolver == nil {
 		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: case.resolver is required to build a signed nexum accord bundle", ErrAccordMismatch)
 	}
-	if len(resolverPriv) != ed25519.PrivateKeySize {
-		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: invalid resolver private key", ErrInvalidSignature)
+	if canon.Resolver.EncryptionKey != "" {
+		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: resolver pins encryption_key; use BuildSignedAccordBundleWithIdentities", ErrAccordMismatch)
 	}
-	resPubHex := hex.EncodeToString(resolverPriv.Public().(ed25519.PublicKey))
-	if resPubHex != canon.Resolver.PublicKey {
-		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: resolver private key does not match case.resolver.public_key", ErrInvalidSignature)
+	panelByID := make(map[string]Reviewer, len(canon.Panel))
+	for _, r := range canon.Panel {
+		panelByID[r.ID] = r
+	}
+
+	panelIDs := make(map[string]nex.Identity, len(votes))
+	for _, v := range votes {
+		if r, ok := panelByID[v.ReviewerID]; ok && r.EncryptionKey != "" {
+			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: reviewer %q pins encryption_key; use BuildSignedAccordBundleWithIdentities", ErrAccordMismatch, v.ReviewerID)
+		}
+		priv, ok := panelKeys[v.ReviewerID]
+		if !ok {
+			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: missing private key for reviewer %q", ErrAccordMismatch, v.ReviewerID)
+		}
+		id, err := publicBallotAccordSigner(priv)
+		if err != nil {
+			return nex.AccordBundle{}, "", nex.AccordView{}, err
+		}
+		panelIDs[v.ReviewerID] = id
+	}
+
+	resID, err := publicBallotAccordSigner(resolverPriv)
+	if err != nil {
+		return nex.AccordBundle{}, "", nex.AccordView{}, err
+	}
+	return BuildSignedAccordBundleWithIdentities(canon, votes, evaluatedAt, panelIDs, resID)
+}
+
+// BuildSignedAccordBundleWithIdentities constructs a complete, offline-verifiable
+// Nexum v3.3.0 AccordBundle using caller-supplied nex.Identity keypairs (for
+// example, independently generated via nex.NewIdentity() with pinned EncryptionKey).
+func BuildSignedAccordBundleWithIdentities(
+	c AppealCase,
+	votes []SignedVote,
+	evaluatedAt time.Time,
+	panelIdentities map[string]nex.Identity,
+	resolverIdentity nex.Identity,
+) (nex.AccordBundle, string, nex.AccordView, error) {
+	if err := ValidateCase(c); err != nil {
+		return nex.AccordBundle{}, "", nex.AccordView{}, err
+	}
+	canon := canonicalizeCase(c)
+	if canon.Resolver == nil {
+		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: case.resolver is required to build a signed nexum accord bundle", ErrAccordMismatch)
+	}
+	resPub, err := resolverIdentity.Public()
+	if err != nil {
+		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: invalid resolver identity: %v", ErrInvalidSignature, err)
+	}
+	expectedResPub, err := ReviewerNexumPublic(*canon.Resolver)
+	if err != nil {
+		return nex.AccordBundle{}, "", nex.AccordView{}, err
+	}
+	if resPub.ID() != expectedResPub.ID() {
+		return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: resolver identity does not match case.resolver public keys", ErrInvalidSignature)
 	}
 
 	caseDigest, err := CaseDigest(canon)
@@ -271,17 +329,13 @@ func BuildSignedAccordBundle(
 	})
 
 	for i, v := range sortedVotes {
-		priv, ok := panelKeys[v.ReviewerID]
+		id, ok := panelIdentities[v.ReviewerID]
 		if !ok {
-			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: missing private key for reviewer %q", ErrAccordMismatch, v.ReviewerID)
-		}
-		id, err := NexumIdentityFromEd25519(priv)
-		if err != nil {
-			return nex.AccordBundle{}, "", nex.AccordView{}, err
+			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: missing identity for reviewer %q", ErrAccordMismatch, v.ReviewerID)
 		}
 		pub, err := id.Public()
 		if err != nil {
-			return nex.AccordBundle{}, "", nex.AccordView{}, err
+			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: invalid identity for reviewer %q: %v", ErrInvalidSignature, v.ReviewerID, err)
 		}
 		height := uint64(i + 1)
 		cmd := acc.Prepare(pub.ID(), "voter-"+v.ReviewerID, canon.Scope, "vote", fmt.Sprintf("vote-%s", v.ReviewerID), height)
@@ -305,22 +359,13 @@ func BuildSignedAccordBundle(
 		}
 	}
 
-	resID, err := NexumIdentityFromEd25519(resolverPriv)
-	if err != nil {
-		return nex.AccordBundle{}, "", nex.AccordView{}, err
-	}
-	resPub, err := resID.Public()
-	if err != nil {
-		return nex.AccordBundle{}, "", nex.AccordView{}, err
-	}
-
 	if !evaluatedAt.UTC().Before(canon.ExpiresAt) {
 		height := spec.ResolveByHeight
 		cmd := acc.Prepare(resPub.ID(), "resolver-"+canon.Resolver.ID, canon.Scope, "expire", "expire-"+canon.CaseID, height)
 		cmd.Expire = &nex.ExpirePayload{
 			ReasonHash: domainHashBytes(domainExpireReason, []byte(caseDigest+"|deadline_expired")),
 		}
-		sig, err := nex.SignAccordCommand(resID, cmd)
+		sig, err := nex.SignAccordCommand(resolverIdentity, cmd)
 		if err != nil {
 			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: sign expire command: %v", ErrAccordMismatch, err)
 		}
@@ -333,7 +378,7 @@ func BuildSignedAccordBundle(
 		cmd.Resolve = &nex.ResolvePayload{
 			ReasonHash: domainHashBytes(domainResolveReason, []byte(caseDigest+"|resolve")),
 		}
-		sig, err := nex.SignAccordCommand(resID, cmd)
+		sig, err := nex.SignAccordCommand(resolverIdentity, cmd)
 		if err != nil {
 			return nex.AccordBundle{}, "", nex.AccordView{}, fmt.Errorf("%w: sign resolve command: %v", ErrAccordMismatch, err)
 		}
@@ -363,6 +408,9 @@ func evaluateAccordProof(
 	expectedAccordID := expectedSpec.ID()
 
 	if accordBundle == nil {
+		if accordHead != "" {
+			return nil, fmt.Errorf("%w: orphan accord_head %q provided without accord_bundle", ErrAccordMismatch, accordHead)
+		}
 		return &AccordProof{
 			AccordID:               expectedAccordID,
 			DispositionCommitments: commitments,

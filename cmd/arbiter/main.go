@@ -254,12 +254,25 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	asReport := fs.Bool("report", false, "Emit verification result as agent-report/v1 JSON")
 	compact := fs.Bool("compact", false, "Emit compact single-line JSON")
+	requireClerkSig := fs.Bool("require-clerk-sig", false, "Require a valid independent clerk signature on the bundle")
+	clerkID := fs.String("clerk-id", "", "Pin expected independent clerk ID (requires -clerk-pub)")
+	clerkPub := fs.String("clerk-pub", "", "Pin expected independent clerk Ed25519 public key hex (requires -clerk-id)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "arbiter verify: expected exactly one argument (<bundle.json|->)")
 		return exitUsage
+	}
+
+	var opts arbiter.VerifyOptions
+	opts.RequireClerkSignature = *requireClerkSig
+	if *clerkID != "" || *clerkPub != "" {
+		if strings.TrimSpace(*clerkID) == "" || strings.TrimSpace(*clerkPub) == "" {
+			fmt.Fprintln(stderr, "arbiter verify: -clerk-id and -clerk-pub must both be non-empty when pinning a clerk")
+			return exitUsage
+		}
+		opts.PinnedClerks = []arbiter.Reviewer{{ID: *clerkID, PublicKey: *clerkPub}}
 	}
 
 	raw, err := readInput(fs.Arg(0), stdin)
@@ -272,7 +285,7 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return failVerify(stdout, stderr, *asReport, *compact, fmt.Errorf("parse decision bundle json: %w", err))
 	}
 
-	if err := arbiter.VerifyBundle(bundle); err != nil {
+	if err := arbiter.VerifyBundleWithOptions(bundle, opts); err != nil {
 		return failVerify(stdout, stderr, *asReport, *compact, err)
 	}
 
